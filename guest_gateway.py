@@ -2621,6 +2621,10 @@ class GuestGateway:
         }
         return ctx
 
+    @staticmethod
+    def _multi_photo_article(uploaded_media: list[UploadedMedia] | None) -> bool:
+        return sum(item.kind == "photo" for item in uploaded_media or []) >= 2
+
     def _input_rich_message(
         self,
         text: str,
@@ -2724,7 +2728,7 @@ class GuestGateway:
         ).strip()
         text = self._fit_reply(text, uploaded_media=uploaded_media, rich=rich)
         result_id = f"telegram-guest-agent-{time.time_ns()}"
-        public = self._public_media_result(original_text, result_id)
+        public = None if self._multi_photo_article(uploaded_media) else self._public_media_result(original_text, result_id)
         if public:
             return public
         media = (message or {}).get("photo") or []
@@ -2796,7 +2800,8 @@ class GuestGateway:
                 text = self._progress_animation(text, 0)
         elif uploaded_media is None:
             uploaded_media = self._send_owner_media_for_reply(text, guest_query_id)
-        rich = self.cfg.rich_messages_enabled
+        article = self._multi_photo_article(uploaded_media)
+        rich = self.cfg.rich_messages_enabled or article
         fitted_text = self._fit_reply(text, uploaded_media=uploaded_media, rich=rich)
         rich_message = self._placeholder_rich_message(text) if rich and purpose == "placeholder" else None
         payload = {
@@ -2818,7 +2823,7 @@ class GuestGateway:
         try:
             res = self.tg("answerGuestQuery", payload)
         except Exception as e:
-            if not rich or telegram_transient(e):
+            if not rich or article or telegram_transient(e):
                 raise
             print("rich answerGuestQuery failed, retrying text:", redact(str(e))[:500], file=sys.stderr, flush=True)
             payload["result"] = self._guest_inline_result(
@@ -2911,7 +2916,9 @@ class GuestGateway:
     ) -> None:
         rich_text = self._fit_reply(text, uploaded_media=uploaded_media, rich=True)
         fallback_text = self._fit_reply(text, uploaded_media=uploaded_media, rich=False)
-        if self.cfg.rich_messages_enabled:
+        article = self._multi_photo_article(uploaded_media)
+        rich = self.cfg.rich_messages_enabled or article
+        if rich:
             rich_message = self._input_rich_message(text, uploaded_media=uploaded_media)
             try:
                 self.tg("editMessageText", {"inline_message_id": inline_message_id, "rich_message": rich_message})
@@ -2920,7 +2927,7 @@ class GuestGateway:
                 if self._is_message_not_modified(e):
                     self._log_delivery("rich_edit_noop", "editMessageText", len(rich_text), self._rich_message_debug_text(rich_message), inline_message_id=bool(inline_message_id))
                     return
-                if telegram_transient(e):
+                if article or telegram_transient(e):
                     raise
                 print("rich editMessageText failed, retrying text:", redact(str(e))[:500], file=sys.stderr, flush=True)
                 try:
@@ -2949,7 +2956,7 @@ class GuestGateway:
         print(
             "edited guest_answer",
             f"inline_message_id={bool(inline_message_id)}",
-            f"reply_chars={len(rich_text if self.cfg.rich_messages_enabled else fallback_text)}",
+            f"reply_chars={len(rich_text if rich else fallback_text)}",
             flush=True,
         )
 
@@ -2976,7 +2983,8 @@ class GuestGateway:
         rich_fitted = self._fit_reply(text, uploaded_media=uploaded_media, rich=True)
         fallback_fitted = self._fit_reply(text, uploaded_media=uploaded_media, rich=False)
         payload: dict[str, Any] = {"chat_id": chat_id, **self._message_route_params(message)}
-        if self.cfg.rich_messages_enabled:
+        article = self._multi_photo_article(uploaded_media)
+        if self.cfg.rich_messages_enabled or article:
             rich_message = self._input_rich_message(text, uploaded_media=uploaded_media)
             rich_payload = {**payload, "rich_message": rich_message}
             try:
@@ -2992,7 +3000,7 @@ class GuestGateway:
                 print("sent final rich chat message", f"chat_id={chat_id}", f"reply_chars={len(rich_fitted)}", flush=True)
                 return res.get("result") if isinstance(res, dict) else None
             except Exception as e:
-                if telegram_transient(e):
+                if article or telegram_transient(e):
                     raise
                 print("sendRichMessage failed, retrying text:", redact(str(e))[:500], file=sys.stderr, flush=True)
         text_payload = {**payload, "text": fallback_fitted}
@@ -3274,6 +3282,22 @@ class GuestGateway:
             self._delivery_update(job, phase="retry" if safe_retry else "review", next_at=time.time() + delay,
                                   error=redact(str(error))[:500])
             print("guest delivery retained", f"phase={d['phase']}", f"update_id={job.update_id}", flush=True)
+            # A failed staging upload cannot have changed the guest message.
+            # A definitive inline edit rejection likewise cannot replace it.
+            # Never overwrite a potentially successful final edit on timeout.
+            failed_media_edit = (
+                bool(d.get("media")) and d.get("send_kind") == "edit"
+                and bool(re.match(r"HTTP 4\d\d\b", str(error)))
+                and not telegram_transient(error)
+                and not d.get("chat_message")
+            )
+            if (not safe_retry and job.inline_message_id
+                    and (isinstance(error, MediaDeliveryError) or failed_media_edit)):
+                try:
+                    self.edit_guest_answer(job.inline_message_id,
+                        "Не удалось прикрепить файлы. Ответ сохранён.")
+                except Exception as notice_error:
+                    print("guest delivery status edit failed:", redact(str(notice_error))[:300], flush=True)
             if not d.get("owner_fallback_attempted"):
                 # Persist before the non-idempotent fallback to prevent duplicate
                 # owner messages after a lost network response or restart.

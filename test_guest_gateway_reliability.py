@@ -95,9 +95,56 @@ class ReliabilityTests(unittest.TestCase):
                 self.assertIn(job.key, g.pending_jobs)
                 self.assertEqual(job.delivery['phase'], 'review')
                 self.assertEqual(job.delivery['uploads'][0]['status'], 'review')
-                self.assertFalse([m for m, p in g.calls if m == 'editMessageText'])
+                notices = [p for m, p in g.calls if m == 'editMessageText']
+                self.assertEqual(len(notices), 1)
+                self.assertIn('Ответ сохранён', json.dumps(notices[0], ensure_ascii=False))
                 restored = GuestGateway(g.cfg, g.state_path)
                 self.assertTrue(restored.jobs.empty())
+
+    def test_multiple_generated_photos_are_one_inline_article(self):
+        g = self.gateway()
+        g.cfg.rich_messages_enabled = False
+        job, paths = self.media_job(g)
+        g.tg_upload = Mock(side_effect=[
+            {'result': {'photo': [{'file_id': 'first-photo'}]}},
+            {'result': {'photo': [{'file_id': 'second-photo'}]}},
+        ])
+        self.drain(g)
+        self.assertEqual(job.delivery['phase'], 'sent')
+        self.assertEqual(g.tg_upload.call_count, 2)
+        edits = [payload for method, payload in g.calls if method == 'editMessageText']
+        self.assertEqual(len(edits), 1)
+        blocks = edits[0]['rich_message']['blocks']
+        self.assertEqual([(b['type'], b['photo']['media']) for b in blocks if b['type'] == 'photo'],
+                         [('photo', 'first-photo'), ('photo', 'second-photo')])
+        self.assertNotIn(str(paths[0]), json.dumps(blocks))
+        self.assertNotIn(str(paths[1]), json.dumps(blocks))
+
+    def test_photo_article_rejected_is_not_replaced_by_text_success(self):
+        g = self.gateway()
+        job, _ = self.media_job(g)
+        g.tg_upload = Mock(side_effect=[
+            {'result': {'photo': [{'file_id': 'first-photo'}]}},
+            {'result': {'photo': [{'file_id': 'second-photo'}]}},
+        ])
+        base_tg = g.tg
+
+        def tg(method, payload, **kwargs):
+            if method == 'editMessageText' and 'first-photo' in json.dumps(payload):
+                g.calls.append((method, payload))
+                raise RuntimeError('HTTP 400 unsupported rich media')
+            return base_tg(method, payload, **kwargs)
+
+        g.tg = Mock(side_effect=tg)
+        self.drain(g)
+        self.assertEqual(job.delivery['phase'], 'review')
+        self.assertEqual(g.tg_upload.call_count, 2)
+        edits = [payload for method, payload in g.calls if method == 'editMessageText']
+        self.assertEqual(len(edits), 2)
+        self.assertIn('first-photo', json.dumps(edits[0]))
+        self.assertIn('Ответ сохранён', json.dumps(edits[1], ensure_ascii=False))
+        self.assertNotIn('Pictures ready', json.dumps(edits[1]))
+        g._send_owner_message.assert_called_once()
 
     def test_restart_during_second_upload_keeps_first_receipt_and_holds_uncertain_file(self):
         g = self.gateway()
@@ -126,6 +173,7 @@ class ReliabilityTests(unittest.TestCase):
         paths[0].write_bytes(b'different generated content')
         restored = GuestGateway(g.cfg, g.state_path)
         restored.tg_upload = Mock(side_effect=AssertionError('must not upload changed file'))
+        restored.tg = Mock(return_value={'ok': True, 'result': True})
         restored._send_owner_message = Mock()
         with patch('guest_gateway.time.time', return_value=job.delivery['next_at'] + 1):
             restored._schedule_delivery_retries()
